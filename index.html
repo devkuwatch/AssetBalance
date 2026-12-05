@@ -17,6 +17,7 @@ header {
 }
 header h1 { font-size: 1.4rem; font-weight: 600; }
 main { max-width: 960px; margin: 1.5rem auto; padding: 0 1rem; }
+.app-footer { text-align: center; color: #999; font-size: 0.75rem; padding: 0 1rem 1.5rem; }
 .card {
   background: #fff; border-radius: 12px; padding: 1.5rem;
   margin-bottom: 1.5rem; box-shadow: 0 2px 8px rgba(0,0,0,0.08);
@@ -328,6 +329,8 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     </div>
   </div>
 </main>
+<!-- appVersion is stamped with the commit datetime by .githooks/pre-commit -->
+<footer class="app-footer">Version <span id="appVersion">2026-12-05 14:27</span></footer>
 
 <script>
 (function() {

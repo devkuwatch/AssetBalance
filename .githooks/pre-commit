@@ -1,0 +1,18 @@
+#!/bin/sh
+# Stamp the commit datetime into index.html as the app version.
+# Enable with: git config core.hooksPath .githooks
+
+# Only when index.html is part of this commit
+git diff --cached --quiet -- index.html && exit 0
+
+ver=$(date +"%Y-%m-%d %H:%M")
+pat='s|<span id="appVersion">[^<]*</span>|<span id="appVersion">'"$ver"'</span>|'
+
+# Rewrite the staged blob (so unstaged edits are not swept into the commit)
+mode=$(git ls-files -s -- index.html | cut -d' ' -f1)
+blob=$(git show :index.html | sed "$pat" | git hash-object -w --stdin) || exit 1
+git update-index --cacheinfo "$mode,$blob,index.html" || exit 1
+
+# Keep the working copy in sync
+sed -i "$pat" index.html
+exit 0
