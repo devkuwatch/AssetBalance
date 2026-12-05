@@ -151,7 +151,17 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
 
 /* Data management */
 .data-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
-#importFile { display: none; }
+#importFile, #importCsvFile { display: none; }
+
+/* CSV import dialog */
+.settings-dialog.csv-dialog { max-width: 760px; }
+.csv-note { color: #666; font-size: 0.85rem; margin-bottom: 0.75rem; }
+.csv-table { width: 100%; margin-bottom: 0.75rem; }
+.csv-table td, .csv-table th { padding: 0.4rem 0.5rem; font-size: 0.9rem; }
+.csv-table .csv-acct { color: #888; font-size: 0.75rem; display: block; }
+.csv-table select { padding: 0.3rem 0.4rem; border: 1px solid #ccc; border-radius: 6px; font-size: 0.9rem; max-width: 100%; }
+.csv-table tr.unassigned select { border-color: #ef476f; background: #fff0f3; }
+.csv-option { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; margin-bottom: 0.75rem; }
 
 /* Settings dialog */
 .settings-overlay {
@@ -309,6 +319,8 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       <button class="btn btn-secondary" id="exportBtn" data-i18n="btnExport">JSONエクスポート</button>
       <button class="btn btn-secondary" id="importBtn" data-i18n="btnImport">JSONインポート</button>
       <input type="file" id="importFile" accept=".json">
+      <button class="btn btn-secondary" id="importCsvBtn" data-i18n="btnImportCsv">CSVインポート</button>
+      <input type="file" id="importCsvFile" accept=".csv,text/csv">
       <button class="btn btn-danger" id="clearBtn" data-i18n="btnClear">全データクリア</button>
     </div>
   </div>
@@ -381,6 +393,15 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       confirmClearAll: '全てのファンドデータと目標比率をクリアします。よろしいですか？',
       alertImportDone: 'インポートが完了しました。',
       alertImportFail: 'JSONファイルの読み込みに失敗しました。',
+      btnImportCsv: 'CSVインポート',
+      csvDialogTitle: 'CSVインポート',
+      csvNote: 'ファンド名からアセット種別を推定しました。未分類（赤枠）や誤りがあれば選択してください。複数口座の同名ファンドは合算しています。',
+      csvUnassigned: '未分類',
+      csvRemoveMissing: 'CSVに含まれないファンドを削除する',
+      csvWarnUnassigned: 'アセット種別が未選択のファンドがあります。',
+      csvBtnImport: 'インポート',
+      alertCsvFail: 'CSVの形式を認識できませんでした。（ファンド名・評価額の列が必要です）',
+      alertCsvDone: '{n}件のファンドをインポートしました。',
       errNoFunds: 'ファンドが登録されていません。',
       errNoAlloc: '目標アロケーションを設定してください。',
       errInvalidPct: '取り崩し率を正しく入力してください。',
@@ -446,6 +467,15 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       confirmClearAll: 'Clear all fund data and target percentages. Are you sure?',
       alertImportDone: 'Import complete.',
       alertImportFail: 'Failed to read JSON file.',
+      btnImportCsv: 'Import CSV',
+      csvDialogTitle: 'CSV Import',
+      csvNote: 'Asset types were guessed from fund names. Please select any unassigned (red) or incorrect ones. Funds with the same name across accounts are combined.',
+      csvUnassigned: 'Unassigned',
+      csvRemoveMissing: 'Remove funds not included in the CSV',
+      csvWarnUnassigned: 'Some funds have no asset type selected.',
+      csvBtnImport: 'Import',
+      alertCsvFail: 'Could not recognize the CSV format (fund name and market value columns are required).',
+      alertCsvDone: 'Imported {n} funds.',
       errNoFunds: 'No funds registered.',
       errNoAlloc: 'Please set the target allocation.',
       errInvalidPct: 'Please enter a valid withdrawal rate.',
@@ -1245,6 +1275,192 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     };
     reader.readAsText(file);
     e.target.value = '';
+  });
+
+  // --- CSV Import ---
+  function normName(s) {
+    return String(s).normalize('NFKC').replace(/\s+/g, ' ').trim();
+  }
+
+  function decodeCsvBuffer(buf) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch (e) {
+      return new TextDecoder('shift_jis').decode(buf);
+    }
+  }
+
+  function parseCsvRows(text) {
+    const rows = [];
+    let row = [], field = '', inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (text[i + 1] === '"') { field += '"'; i++; }
+          else inQuotes = false;
+        } else field += c;
+      } else if (c === '"') inQuotes = true;
+      else if (c === ',') { row.push(field); field = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(field); rows.push(row); row = []; field = '';
+      } else field += c;
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows;
+  }
+
+  // Extract { name, amount, accounts[] } from a broker holdings CSV.
+  // Detects header rows containing a fund-name column and a market-value column;
+  // rows below a header (until a blank line) are funds. Same-name funds are summed.
+  function extractCsvHoldings(text) {
+    const rows = parseCsvRows(text.replace(/^﻿/, ''));
+    const byName = new Map();
+    let account = '', nameIdx = -1, amtIdx = -1, foundHeader = false;
+    rows.forEach(rawRow => {
+      const row = rawRow.map(c => normName(c));
+      if (row.every(c => c === '')) { nameIdx = -1; return; }
+      if (row.filter(c => c !== '').length === 1 && nameIdx < 0) {
+        const m = row.find(c => c !== '').match(/-([^-]+?)(?:預り)?\s*\(\d+件\)$/);
+        if (m) account = m[1];
+        return;
+      }
+      const ni = row.findIndex(c => /^(ファンド名|銘柄名?|銘柄名称)$/.test(c));
+      const ai = row.findIndex(c => /^(時価)?評価額/.test(c.replace(/\s/g, '')));
+      if (ni >= 0 && ai >= 0) { nameIdx = ni; amtIdx = ai; foundHeader = true; return; }
+      if (nameIdx < 0 || !row[nameIdx]) return;
+      const amount = parseAmount(String(row[amtIdx] || '').replace(/^\+/, '').replace(/円$/, ''));
+      if (isNaN(amount)) return;
+      const key = row[nameIdx];
+      if (!byName.has(key)) byName.set(key, { name: key, amount: 0, accounts: [] });
+      const h = byName.get(key);
+      h.amount += amount;
+      if (account && !h.accounts.includes(account)) h.accounts.push(account);
+    });
+    if (!foundHeader) return null;
+    return Array.from(byName.values()).filter(h => h.amount > 0);
+  }
+
+  // Guess a default asset type from a (NFKC-normalized) fund name. Returns '' if unsure.
+  function guessAssetType(name) {
+    const n = name.toUpperCase();
+    const emerging = /新興国|エマージング|EMERGING/.test(n);
+    const domestic = /国内|日本(株|債|REIT|リート)|TOPIX|日経|225|JPX|J-?REIT|Jリート|東証/.test(n) && !/除く日本/.test(n);
+    const foreign = /先進国|外国|海外|グローバル|全世界|除く日本|米国|S&P|NASDAQ|ナスダック|ダウ|欧州|ヨーロッパ/.test(n);
+    const mixed = /全世界|オール・?カントリー|バランス|8資産|4資産|ALL COUNTRY/.test(n);
+    let guess = '';
+    if (/ゴールド|GOLD|純金|金ファンド|プラチナ|コモディティ|COMMODITY|原油/.test(n)) guess = 'コモディティ';
+    else if (/リート|REIT|不動産/.test(n)) guess = domestic ? '国内REIT' : (foreign ? '海外REIT' : '');
+    else if (/債券|債|BOND/.test(n)) guess = emerging ? '新興国債券' : domestic ? '国内債券' : foreign ? '海外先進国債券' : '';
+    else if (mixed) guess = '';
+    else if (/株|インデックス|INDEX|日経|TOPIX|S&P|NASDAQ|ナスダック|ダウ/.test(n)) guess = emerging ? '新興国株' : domestic ? '国内株' : foreign ? '海外先進国株' : '';
+    return assetTypes.includes(guess) ? guess : '';
+  }
+
+  function openCsvImportDialog(holdings) {
+    const existingByName = new Map();
+    funds.forEach(f => { const k = normName(f.name); if (!existingByName.has(k)) existingByName.set(k, f); });
+    holdings.forEach(h => {
+      const ex = existingByName.get(h.name);
+      h.assetType = (ex && assetTypes.includes(ex.assetType)) ? ex.assetType : guessAssetType(h.name);
+    });
+
+    const overlay = document.createElement('div');
+    overlay.className = 'settings-overlay';
+    const dialog = document.createElement('div');
+    dialog.className = 'settings-dialog csv-dialog';
+    const total = holdings.reduce((s, h) => s + h.amount, 0);
+    const options = (sel) => `<option value="">${escapeHtml(t('csvUnassigned'))}</option>` +
+      assetTypes.map(a => `<option value="${escapeHtml(a)}"${a === sel ? ' selected' : ''}>${escapeHtml(tAsset(a))}</option>`).join('');
+    dialog.innerHTML = `
+      <h2>${escapeHtml(t('csvDialogTitle'))}</h2>
+      <p class="csv-note">${escapeHtml(t('csvNote'))}</p>
+      <div class="table-scroll">
+      <table class="csv-table">
+        <thead><tr><th>${escapeHtml(t('thFundName'))}</th><th class="amount">${escapeHtml(t('thAmount'))}</th><th>${escapeHtml(t('thAssetType'))}</th></tr></thead>
+        <tbody>${holdings.map((h, i) => `
+          <tr class="${h.assetType ? '' : 'unassigned'}">
+            <td>${escapeHtml(h.name)}${h.accounts.length ? `<span class="csv-acct">${escapeHtml(h.accounts.join(' / '))}</span>` : ''}</td>
+            <td class="amount">${formatYen(h.amount)}</td>
+            <td><select data-idx="${i}">${options(h.assetType)}</select></td>
+          </tr>`).join('')}
+        </tbody>
+        <tfoot><tr class="total-row"><td>${escapeHtml(t('totalLabel'))}</td><td class="amount">${formatYen(total)}</td><td></td></tr></tfoot>
+      </table>
+      </div>
+      <label class="csv-option"><input type="checkbox" id="csvRemoveMissing" checked>${escapeHtml(t('csvRemoveMissing'))}</label>
+      <p class="validation-warn" id="csvWarn">${escapeHtml(t('csvWarnUnassigned'))}</p>
+      <div class="settings-actions">
+        <button type="button" class="btn btn-secondary" id="csvCancelBtn">${escapeHtml(t('btnSettingsCancel'))}</button>
+        <button type="button" class="btn btn-primary" id="csvImportBtn">${escapeHtml(t('csvBtnImport'))}</button>
+      </div>`;
+    overlay.appendChild(dialog);
+    document.body.appendChild(overlay);
+
+    function close() {
+      document.removeEventListener('keydown', onEsc);
+      overlay.remove();
+    }
+    function onEsc(e) { if (e.key === 'Escape') close(); }
+    document.addEventListener('keydown', onEsc);
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+    dialog.querySelector('#csvCancelBtn').addEventListener('click', close);
+
+    dialog.querySelector('tbody').addEventListener('change', function(e) {
+      const sel = e.target.closest('select[data-idx]');
+      if (!sel) return;
+      holdings[+sel.dataset.idx].assetType = sel.value;
+      sel.closest('tr').classList.toggle('unassigned', !sel.value);
+      if (holdings.every(h => h.assetType)) dialog.querySelector('#csvWarn').classList.remove('show');
+    });
+
+    dialog.querySelector('#csvImportBtn').addEventListener('click', function() {
+      if (!holdings.every(h => h.assetType)) {
+        dialog.querySelector('#csvWarn').classList.add('show');
+        const first = dialog.querySelector('tr.unassigned select');
+        if (first) first.focus();
+        return;
+      }
+      const removeMissing = dialog.querySelector('#csvRemoveMissing').checked;
+      const csvByName = new Map(holdings.map(h => [h.name, h]));
+      const used = new Set();
+      const result = [];
+      // Update existing funds in place (keeps their order), optionally drop the rest
+      funds.forEach(f => {
+        const k = normName(f.name);
+        const h = csvByName.get(k);
+        if (h && !used.has(k)) {
+          used.add(k);
+          result.push(Object.assign({}, f, { amount: h.amount, assetType: h.assetType }));
+        } else if (!removeMissing) {
+          result.push(f);
+        }
+      });
+      holdings.forEach(h => {
+        if (!used.has(h.name)) result.push({ id: genId(), name: h.name, assetType: h.assetType, amount: h.amount });
+      });
+      funds = result;
+      save();
+      renderAll();
+      close();
+      alert(t('alertCsvDone').replace('{n}', holdings.length));
+    });
+  }
+
+  document.getElementById('importCsvBtn').addEventListener('click', function() {
+    document.getElementById('importCsvFile').click();
+  });
+
+  document.getElementById('importCsvFile').addEventListener('change', function(e) {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    file.arrayBuffer().then(buf => {
+      const holdings = extractCsvHoldings(decodeCsvBuffer(buf));
+      if (!holdings || holdings.length === 0) { alert(t('alertCsvFail')); return; }
+      openCsvImportDialog(holdings);
+    }).catch(() => alert(t('alertCsvFail')));
   });
 
   // --- Clear All ---
