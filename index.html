@@ -161,6 +161,9 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
 .csv-table .csv-acct { color: #888; font-size: 0.75rem; display: block; }
 .csv-table select { padding: 0.3rem 0.4rem; border: 1px solid #ccc; border-radius: 6px; font-size: 0.9rem; max-width: 100%; }
 .csv-table tr.unassigned select { border-color: #ef476f; background: #fff0f3; }
+.csv-accounts { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 1rem; font-size: 0.9rem; margin-bottom: 0.75rem; padding: 0.5rem 0.75rem; background: #f8f9fa; border-radius: 8px; }
+.csv-accounts span { color: #666; font-weight: 600; }
+.csv-accounts label { display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer; }
 .csv-option { display: flex; align-items: center; gap: 0.4rem; font-size: 0.9rem; margin-bottom: 0.75rem; }
 
 /* Settings dialog */
@@ -399,6 +402,8 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       csvUnassigned: '未分類',
       csvRemoveMissing: 'CSVに含まれないファンドを削除する',
       csvWarnUnassigned: 'アセット種別が未選択のファンドがあります。',
+      csvWarnNone: 'インポート対象のファンドがありません。口座を選択してください。',
+      csvAccounts: '対象口座:',
       csvBtnImport: 'インポート',
       alertCsvFail: 'CSVの形式を認識できませんでした。（ファンド名・評価額の列が必要です）',
       alertCsvDone: '{n}件のファンドをインポートしました。',
@@ -473,6 +478,8 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       csvUnassigned: 'Unassigned',
       csvRemoveMissing: 'Remove funds not included in the CSV',
       csvWarnUnassigned: 'Some funds have no asset type selected.',
+      csvWarnNone: 'No funds to import. Please select at least one account.',
+      csvAccounts: 'Accounts:',
       csvBtnImport: 'Import',
       alertCsvFail: 'Could not recognize the CSV format (fund name and market value columns are required).',
       alertCsvDone: 'Imported {n} funds.',
@@ -506,6 +513,7 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
 
   let chart = null;
   let lastAddedFundId = null;
+  let csvExcludedAccounts = []; // account labels unchecked in the last CSV import
 
   let lang = (navigator.language || '').startsWith('ja') ? 'ja' : 'en';
 
@@ -575,7 +583,7 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
 
   // --- Persistence ---
   function save() {
-    const data = { funds, targetPcts, assetTypes, assetColors, lang };
+    const data = { funds, targetPcts, assetTypes, assetColors, lang, csvExcludedAccounts };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
   }
 
@@ -590,6 +598,7 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
         assetColors.push(DEFAULT_COLORS[assetColors.length] || '#888888');
       }
       if (data.lang === 'en' || data.lang === 'ja') lang = data.lang;
+      if (Array.isArray(data.csvExcludedAccounts)) csvExcludedAccounts = data.csvExcludedAccounts.filter(a => typeof a === 'string');
       if (Array.isArray(data.funds)) funds = data.funds;
       if (data.targetPcts) {
         targetPcts = {};
@@ -1311,12 +1320,14 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     return rows;
   }
 
-  // Extract { name, amount, accounts[] } from a broker holdings CSV.
+  // Extract { holdings: [{ name, byAccount: {account: amount} }], accounts: [] } from a broker holdings CSV.
   // Detects header rows containing a fund-name column and a market-value column;
-  // rows below a header (until a blank line) are funds. Same-name funds are summed.
+  // rows below a header (until a blank line) are funds. Account labels come from
+  // section titles like "保有状況-金額指定-特定預り (2件)".
   function extractCsvHoldings(text) {
     const rows = parseCsvRows(text.replace(/^﻿/, ''));
     const byName = new Map();
+    const accounts = [];
     let account = '', nameIdx = -1, amtIdx = -1, foundHeader = false;
     rows.forEach(rawRow => {
       const row = rawRow.map(c => normName(c));
@@ -1333,13 +1344,13 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       const amount = parseAmount(String(row[amtIdx] || '').replace(/^\+/, '').replace(/円$/, ''));
       if (isNaN(amount)) return;
       const key = row[nameIdx];
-      if (!byName.has(key)) byName.set(key, { name: key, amount: 0, accounts: [] });
+      if (!byName.has(key)) byName.set(key, { name: key, byAccount: {} });
       const h = byName.get(key);
-      h.amount += amount;
-      if (account && !h.accounts.includes(account)) h.accounts.push(account);
+      h.byAccount[account] = (h.byAccount[account] || 0) + amount;
+      if (!accounts.includes(account)) accounts.push(account);
     });
     if (!foundHeader) return null;
-    return Array.from(byName.values()).filter(h => h.amount > 0);
+    return { holdings: Array.from(byName.values()), accounts };
   }
 
   // Guess a default asset type from a (NFKC-normalized) fund name. Returns '' if unsure.
@@ -1358,7 +1369,21 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     return assetTypes.includes(guess) ? guess : '';
   }
 
-  function openCsvImportDialog(holdings) {
+  function openCsvImportDialog(holdings, accounts) {
+    const labeledAccounts = accounts.filter(a => a !== '');
+    const included = new Set(accounts.filter(a => !csvExcludedAccounts.includes(a)));
+    function recalc() {
+      holdings.forEach(h => {
+        h.amount = 0;
+        h.accounts = [];
+        Object.keys(h.byAccount).forEach(a => {
+          if (!included.has(a)) return;
+          h.amount += h.byAccount[a];
+          if (a) h.accounts.push(a);
+        });
+      });
+    }
+    recalc();
     const existingByName = new Map();
     funds.forEach(f => { const k = normName(f.name); if (!existingByName.has(k)) existingByName.set(k, f); });
     holdings.forEach(h => {
@@ -1370,23 +1395,25 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     overlay.className = 'settings-overlay';
     const dialog = document.createElement('div');
     dialog.className = 'settings-dialog csv-dialog';
-    const total = holdings.reduce((s, h) => s + h.amount, 0);
     const options = (sel) => `<option value="">${escapeHtml(t('csvUnassigned'))}</option>` +
       assetTypes.map(a => `<option value="${escapeHtml(a)}"${a === sel ? ' selected' : ''}>${escapeHtml(tAsset(a))}</option>`).join('');
     dialog.innerHTML = `
       <h2>${escapeHtml(t('csvDialogTitle'))}</h2>
       <p class="csv-note">${escapeHtml(t('csvNote'))}</p>
+      ${labeledAccounts.length ? `<div class="csv-accounts"><span>${escapeHtml(t('csvAccounts'))}</span>${labeledAccounts.map(a => `
+        <label><input type="checkbox" data-account="${escapeHtml(a)}"${included.has(a) ? ' checked' : ''}>${escapeHtml(a)}</label>`).join('')}
+      </div>` : ''}
       <div class="table-scroll">
       <table class="csv-table">
         <thead><tr><th>${escapeHtml(t('thFundName'))}</th><th class="amount">${escapeHtml(t('thAmount'))}</th><th>${escapeHtml(t('thAssetType'))}</th></tr></thead>
         <tbody>${holdings.map((h, i) => `
-          <tr class="${h.assetType ? '' : 'unassigned'}">
-            <td>${escapeHtml(h.name)}${h.accounts.length ? `<span class="csv-acct">${escapeHtml(h.accounts.join(' / '))}</span>` : ''}</td>
-            <td class="amount">${formatYen(h.amount)}</td>
+          <tr data-row="${i}">
+            <td>${escapeHtml(h.name)}<span class="csv-acct"></span></td>
+            <td class="amount csv-amt"></td>
             <td><select data-idx="${i}">${options(h.assetType)}</select></td>
           </tr>`).join('')}
         </tbody>
-        <tfoot><tr class="total-row"><td>${escapeHtml(t('totalLabel'))}</td><td class="amount">${formatYen(total)}</td><td></td></tr></tfoot>
+        <tfoot><tr class="total-row"><td>${escapeHtml(t('totalLabel'))}</td><td class="amount" id="csvTotal"></td><td></td></tr></tfoot>
       </table>
       </div>
       <label class="csv-option"><input type="checkbox" id="csvRemoveMissing" checked>${escapeHtml(t('csvRemoveMissing'))}</label>
@@ -1397,6 +1424,30 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       </div>`;
     overlay.appendChild(dialog);
     document.body.appendChild(overlay);
+
+    const activeHoldings = () => holdings.filter(h => h.amount > 0);
+    const warnEl = dialog.querySelector('#csvWarn');
+    function renderRows() {
+      holdings.forEach((h, i) => {
+        const tr = dialog.querySelector(`tr[data-row="${i}"]`);
+        tr.style.display = h.amount > 0 ? '' : 'none';
+        tr.classList.toggle('unassigned', !h.assetType);
+        tr.querySelector('.csv-acct').textContent = h.accounts.join(' / ');
+        tr.querySelector('.csv-amt').textContent = formatYen(h.amount);
+      });
+      dialog.querySelector('#csvTotal').textContent = formatYen(activeHoldings().reduce((s, h) => s + h.amount, 0));
+      warnEl.classList.remove('show');
+    }
+    renderRows();
+
+    const accountsEl = dialog.querySelector('.csv-accounts');
+    if (accountsEl) accountsEl.addEventListener('change', function(e) {
+      const cb = e.target.closest('input[data-account]');
+      if (!cb) return;
+      if (cb.checked) included.add(cb.dataset.account); else included.delete(cb.dataset.account);
+      recalc();
+      renderRows();
+    });
 
     function close() {
       document.removeEventListener('keydown', onEsc);
@@ -1412,18 +1463,25 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
       if (!sel) return;
       holdings[+sel.dataset.idx].assetType = sel.value;
       sel.closest('tr').classList.toggle('unassigned', !sel.value);
-      if (holdings.every(h => h.assetType)) dialog.querySelector('#csvWarn').classList.remove('show');
+      if (activeHoldings().every(h => h.assetType)) warnEl.classList.remove('show');
     });
 
     dialog.querySelector('#csvImportBtn').addEventListener('click', function() {
-      if (!holdings.every(h => h.assetType)) {
-        dialog.querySelector('#csvWarn').classList.add('show');
-        const first = dialog.querySelector('tr.unassigned select');
-        if (first) first.focus();
+      const active = activeHoldings();
+      if (active.length === 0) {
+        warnEl.textContent = t('csvWarnNone');
+        warnEl.classList.add('show');
+        return;
+      }
+      if (!active.every(h => h.assetType)) {
+        warnEl.textContent = t('csvWarnUnassigned');
+        warnEl.classList.add('show');
+        const first = Array.from(dialog.querySelectorAll('tr.unassigned')).find(tr => tr.style.display !== 'none');
+        if (first) first.querySelector('select').focus();
         return;
       }
       const removeMissing = dialog.querySelector('#csvRemoveMissing').checked;
-      const csvByName = new Map(holdings.map(h => [h.name, h]));
+      const csvByName = new Map(active.map(h => [h.name, h]));
       const used = new Set();
       const result = [];
       // Update existing funds in place (keeps their order), optionally drop the rest
@@ -1437,14 +1495,19 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
           result.push(f);
         }
       });
-      holdings.forEach(h => {
+      active.forEach(h => {
         if (!used.has(h.name)) result.push({ id: genId(), name: h.name, assetType: h.assetType, amount: h.amount });
       });
       funds = result;
+      if (labeledAccounts.length) {
+        // Remember unchecked accounts for next time (keep ones not present in this CSV)
+        csvExcludedAccounts = csvExcludedAccounts.filter(a => !accounts.includes(a))
+          .concat(labeledAccounts.filter(a => !included.has(a)));
+      }
       save();
       renderAll();
       close();
-      alert(t('alertCsvDone').replace('{n}', holdings.length));
+      alert(t('alertCsvDone').replace('{n}', active.length));
     });
   }
 
@@ -1457,9 +1520,9 @@ tr.just-added { animation: row-highlight 1.5s ease-out; }
     e.target.value = '';
     if (!file) return;
     file.arrayBuffer().then(buf => {
-      const holdings = extractCsvHoldings(decodeCsvBuffer(buf));
-      if (!holdings || holdings.length === 0) { alert(t('alertCsvFail')); return; }
-      openCsvImportDialog(holdings);
+      const parsed = extractCsvHoldings(decodeCsvBuffer(buf));
+      if (!parsed || parsed.holdings.length === 0) { alert(t('alertCsvFail')); return; }
+      openCsvImportDialog(parsed.holdings, parsed.accounts);
     }).catch(() => alert(t('alertCsvFail')));
   });
 
